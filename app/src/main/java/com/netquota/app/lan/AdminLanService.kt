@@ -59,7 +59,7 @@ class AdminLanService : Service() {
         ensureChannel()
         if (membersMap.isEmpty()) {
             prefs.loadAdminMembers().forEach { membersMap[it.deviceId] = it }
-            emitMembers()
+            _members.value = membersMap.values.sortedByDescending { it.lastSeenMs }
         }
     }
 
