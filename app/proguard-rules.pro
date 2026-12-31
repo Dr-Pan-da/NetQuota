@@ -1,1 +1,6 @@
 -keep class hev.htproxy.** { *; }
+-keep class com.netquota.app.data.** { *; }
+-keep class com.netquota.app.lan.** { *; }
+-keep class com.netquota.app.background.** { *; }
+-dontwarn com.google.zxing.**
+-dontwarn androidx.camera.**

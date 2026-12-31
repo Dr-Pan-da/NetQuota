@@ -3,9 +3,11 @@ package com.netquota.app.lan
 import com.netquota.app.data.AppUsageItem
 import com.netquota.app.data.CommandType
 import com.netquota.app.data.EnforcementMode
+import com.netquota.app.data.EntertainmentPackages
 import com.netquota.app.data.InstantCommand
 import com.netquota.app.data.MemberPolicy
 import com.netquota.app.data.NetworkInvite
+import com.netquota.app.data.QuotaCycle
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -25,10 +27,6 @@ data class HeartbeatResult(
 
 object MemberLanClient {
 
-    /**
-     * Broadcasts a UDP discovery packet on the local Wi-Fi network so the Member
-     * only has to type the 4-digit room code (e.g. NQ-4821 or 4821).
-     */
     fun discoverAdminByCode(joinCode: String, timeoutMs: Int = 2_500): NetworkInvite? {
         return runCatching {
             val clean = joinCode.trim().uppercase()
@@ -36,16 +34,13 @@ object MemberLanClient {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
                 socket.soTimeout = timeoutMs
-                val targets = listOf("255.255.255.255")
-                for (ip in targets) {
-                    val pkt = DatagramPacket(
-                        msg,
-                        msg.size,
-                        InetAddress.getByName(ip),
-                        AdminLanService.DISCOVERY_PORT
-                    )
-                    runCatching { socket.send(pkt) }
-                }
+                val pkt = DatagramPacket(
+                    msg,
+                    msg.size,
+                    InetAddress.getByName("255.255.255.255"),
+                    AdminLanService.DISCOVERY_PORT
+                )
+                runCatching { socket.send(pkt) }
                 val buf = ByteArray(2048)
                 val respPkt = DatagramPacket(buf, buf.size)
                 socket.receive(respPkt)
@@ -66,11 +61,7 @@ object MemberLanClient {
         }.getOrNull()
     }
 
-    fun joinRoom(
-        invite: NetworkInvite,
-        deviceId: String,
-        displayName: String
-    ): HeartbeatResult {
+    fun joinRoom(invite: NetworkInvite, deviceId: String, displayName: String): HeartbeatResult {
         val payload = JSONObject().apply {
             put("token", invite.token)
             put("deviceId", deviceId)
@@ -108,6 +99,8 @@ object MemberLanClient {
         usedBytes: Long,
         activeMode: EnforcementMode,
         isOnWifi: Boolean,
+        isAtHome: Boolean,
+        tamperAlert: Boolean,
         hasUsagePermission: Boolean,
         hasVpnPermission: Boolean,
         topApps: List<AppUsageItem>
@@ -127,11 +120,13 @@ object MemberLanClient {
             put("usedBytes", usedBytes)
             put("activeMode", activeMode.name)
             put("isOnWifi", isOnWifi)
+            put("isAtHome", isAtHome)
+            put("tamperAlert", tamperAlert)
             put("hasUsagePermission", hasUsagePermission)
             put("hasVpnPermission", hasVpnPermission)
             put("topApps", appsArr)
         }
-        return postJson("http://${invite.hostIp}:${invite.port}/api/heartbeat", payload)
+        return postJson("http://${invite.hostIp}:${invite.port}/api/heartbeat", payload, invite)
     }
 
     private fun postJson(
@@ -158,20 +153,34 @@ object MemberLanClient {
 
             val obj = JSONObject(text)
             if (code !in 200..299 || !obj.optBoolean("ok", false)) {
-                return HeartbeatResult(
-                    connected = false,
-                    error = obj.optString("error", "http_$code")
-                )
+                return HeartbeatResult(connected = false, error = obj.optString("error", "http_$code"))
             }
 
             val policy = obj.optJSONObject("policy")?.let { p ->
+                val bArr = p.optJSONArray("blockedPackages")
+                val blocked = if (bArr != null && bArr.length() > 0) {
+                    buildSet { for (k in 0 until bArr.length()) add(bArr.getString(k)) }
+                } else EntertainmentPackages.defaultBlocked
+
+                val fArr = p.optJSONArray("routerFingerprints")
+                val fps = if (fArr != null) {
+                    buildSet { for (k in 0 until fArr.length()) add(fArr.getString(k)) }
+                } else emptySet()
+
                 MemberPolicy(
                     dailyLimitBytes = p.optLong("dailyLimitBytes", 1L * 1024 * 1024 * 1024),
                     throttleKbps = p.optInt("throttleKbps", 256),
                     actionOnLimit = runCatching {
                         EnforcementMode.valueOf(p.optString("actionOnLimit", EnforcementMode.THROTTLE.name))
                     }.getOrDefault(EnforcementMode.THROTTLE),
-                    autoEnforce = p.optBoolean("autoEnforce", true)
+                    autoEnforce = p.optBoolean("autoEnforce", true),
+                    cycle = runCatching {
+                        QuotaCycle.valueOf(p.optString("cycle", QuotaCycle.DAILY.name))
+                    }.getOrDefault(QuotaCycle.DAILY),
+                    resetHour = p.optInt("resetHour", 4).coerceIn(0, 23),
+                    blockedPackages = blocked,
+                    routerFingerprints = fps,
+                    enforceOnlyAtHome = p.optBoolean("enforceOnlyAtHome", false)
                 )
             }
 
@@ -186,16 +195,13 @@ object MemberLanClient {
                 )
             }
 
-            val resolved = if (baseInvite != null) {
-                val returnedToken = obj.optString("token").ifBlank { baseInvite.token }
-                val returnedRoom = obj.optString("roomName").ifBlank { baseInvite.roomName }
-                val returnedCode = obj.optString("joinCode").ifBlank { baseInvite.joinCode }
-                baseInvite.copy(
-                    roomName = returnedRoom,
-                    joinCode = returnedCode,
-                    token = returnedToken
-                )
-            } else null
+            val resolved = baseInvite?.copy(
+                roomName = obj.optString("roomName").ifBlank { baseInvite.roomName },
+                joinCode = obj.optString("joinCode").ifBlank { baseInvite.joinCode },
+                token = obj.optString("token").ifBlank { baseInvite.token },
+                wifiSsid = obj.optString("wifiSsid").ifBlank { baseInvite.wifiSsid },
+                wifiPassword = obj.optString("wifiPassword").ifBlank { baseInvite.wifiPassword }
+            )
 
             HeartbeatResult(
                 connected = true,

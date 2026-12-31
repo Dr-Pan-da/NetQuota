@@ -4,12 +4,15 @@ import android.app.AppOpsManager
 import android.app.usage.NetworkStats
 import android.app.usage.NetworkStatsManager
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Process
 import com.netquota.app.data.AppUsageItem
+import com.netquota.app.data.DailyUsagePoint
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 
 object UsageTracker {
 
@@ -53,11 +56,33 @@ object UsageTracker {
         }.getOrDefault(0L)
     }
 
+    fun getDailyUsageHistory(context: Context, days: Int): List<DailyUsagePoint> {
+        if (!hasUsageStatsPermission(context) || days <= 0) return emptyList()
+        val labelFmt = SimpleDateFormat(if (days <= 7) "EEE" else "d/M", Locale("ar"))
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val points = mutableListOf<DailyUsagePoint>()
+        for (i in (days - 1) downTo 0) {
+            val dayStart = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -i) }.timeInMillis
+            val dayEnd = (cal.clone() as Calendar).apply {
+                add(Calendar.DAY_OF_YEAR, -i + 1)
+            }.timeInMillis.coerceAtMost(System.currentTimeMillis())
+            val bytes = getWifiUsageBytes(context, dayStart, dayEnd)
+            val label = if (i == 0) "اليوم" else labelFmt.format(dayStart)
+            points.add(DailyUsagePoint(dayLabel = label, bytes = bytes))
+        }
+        return points
+    }
+
     fun getTopWifiApps(
         context: Context,
         startTimeMs: Long,
         endTimeMs: Long = System.currentTimeMillis(),
-        limit: Int = 8
+        limit: Int = 10
     ): List<AppUsageItem> {
         if (!hasUsageStatsPermission(context) || endTimeMs <= startTimeMs) return emptyList()
         return runCatching {

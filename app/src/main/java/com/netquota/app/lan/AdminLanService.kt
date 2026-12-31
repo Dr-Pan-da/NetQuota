@@ -16,9 +16,12 @@ import com.netquota.app.MainActivity
 import com.netquota.app.data.AppUsageItem
 import com.netquota.app.data.CommandType
 import com.netquota.app.data.EnforcementMode
+import com.netquota.app.data.EntertainmentPackages
+import com.netquota.app.data.EventEntry
 import com.netquota.app.data.InstantCommand
 import com.netquota.app.data.MemberPolicy
 import com.netquota.app.data.PrefsManager
+import com.netquota.app.data.QuotaCycle
 import com.netquota.app.data.RemoteMember
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,7 +48,11 @@ data class AdminServerState(
     val port: Int = 8787,
     val roomName: String = "",
     val joinCode: String = "",
-    val token: String = ""
+    val token: String = "",
+    val routerFingerprints: Set<String> = emptySet(),
+    val enforceOnlyAtHome: Boolean = false,
+    val wifiSsid: String = "",
+    val wifiPassword: String = ""
 )
 
 class AdminLanService : Service() {
@@ -60,10 +67,7 @@ class AdminLanService : Service() {
         super.onCreate()
         prefs = PrefsManager(this)
         ensureChannel()
-        if (membersMap.isEmpty()) {
-            prefs.loadAdminMembers().forEach { membersMap[it.deviceId] = it }
-            _members.value = membersMap.values.sortedByDescending { it.lastSeenMs }
-        }
+        loadPersistedMembers(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -81,7 +85,7 @@ class AdminLanService : Service() {
         }
 
         startAsForeground("غرفة «${session.adminRoomName}» متاحة على الواي فاي")
-        startServer(session.adminRoomName, session.adminJoinCode, session.adminToken, session.adminPort)
+        startServer(session)
         return START_STICKY
     }
 
@@ -92,21 +96,23 @@ class AdminLanService : Service() {
         super.onDestroy()
     }
 
-    private fun startServer(roomName: String, joinCode: String, token: String, preferredPort: Int) {
+    private fun startServer(session: com.netquota.app.data.RoomSession) {
         if (running.get()) {
             val ip = getLocalWifiIpv4()
             _serverState.value = _serverState.value.copy(
                 hostIp = ip,
-                roomName = roomName,
-                joinCode = joinCode,
-                token = token
+                roomName = session.adminRoomName,
+                joinCode = session.adminJoinCode,
+                token = session.adminToken,
+                routerFingerprints = session.adminRouterFingerprints,
+                enforceOnlyAtHome = session.adminEnforceOnlyAtHome,
+                wifiSsid = session.adminWifiSsid,
+                wifiPassword = session.adminWifiPassword
             )
             return
         }
 
-        val ss = runCatching { ServerSocket(preferredPort) }.getOrElse {
-            ServerSocket(0)
-        }
+        val ss = runCatching { ServerSocket(session.adminPort) }.getOrElse { ServerSocket(0) }
         serverSocket = ss
         running.set(true)
         val actualPort = ss.localPort
@@ -116,9 +122,13 @@ class AdminLanService : Service() {
             isRunning = true,
             hostIp = ip,
             port = actualPort,
-            roomName = roomName,
-            joinCode = joinCode,
-            token = token
+            roomName = session.adminRoomName,
+            joinCode = session.adminJoinCode,
+            token = session.adminToken,
+            routerFingerprints = session.adminRouterFingerprints,
+            enforceOnlyAtHome = session.adminEnforceOnlyAtHome,
+            wifiSsid = session.adminWifiSsid,
+            wifiPassword = session.adminWifiPassword
         )
 
         executor.execute {
@@ -126,13 +136,13 @@ class AdminLanService : Service() {
                 try {
                     val client = ss.accept()
                     client.soTimeout = 10_000
-                    executor.execute { handleHttpClient(client, roomName, joinCode, token) }
+                    executor.execute { handleHttpClient(client, session.adminRoomName, session.adminJoinCode, session.adminToken) }
                 } catch (_: Exception) {
                     if (running.get()) Log.w(TAG, "LAN server accept error")
                 }
             }
         }
-        startDiscoveryResponder(roomName, joinCode, actualPort, token)
+        startDiscoveryResponder(session.adminRoomName, session.adminJoinCode, actualPort, session.adminToken)
         Log.i(TAG, "Admin LAN Server running on $ip:$actualPort (discovery UDP:$DISCOVERY_PORT)")
     }
 
@@ -233,13 +243,7 @@ class AdminLanService : Service() {
                     val topApps = buildList {
                         for (i in 0 until topAppsArr.length()) {
                             val a = topAppsArr.optJSONObject(i) ?: continue
-                            add(
-                                AppUsageItem(
-                                    packageName = a.optString("pkg"),
-                                    appName = a.optString("name"),
-                                    bytes = a.optLong("bytes", 0L)
-                                )
-                            )
+                            add(AppUsageItem(a.optString("pkg"), a.optString("name"), a.optLong("bytes", 0L)))
                         }
                     }
 
@@ -247,25 +251,45 @@ class AdminLanService : Service() {
                         EnforcementMode.valueOf(body.optString("activeMode", EnforcementMode.OFF.name))
                     }.getOrDefault(EnforcementMode.OFF)
 
+                    val usedBytes = body.optLong("usedBytes", existing.usedBytes)
+                    val tamperAlert = body.optBoolean("tamperAlert", false)
+                    val isAtHome = body.optBoolean("isAtHome", true)
+
+                    // Log tamper or quota hit transitions
+                    if (tamperAlert && !existing.tamperAlert) {
+                        logEvent(this, "tamper", "تنبيه سحب صلاحيات", "${existing.name} أوقف صلاحية الحماية أو الاستهلاك أثناء الاتصال بالمنزل")
+                    }
+                    if (usedBytes >= existing.policy.dailyLimitBytes && existing.usedBytes < existing.policy.dailyLimitBytes) {
+                        logEvent(this, "quota_hit", "تجاوز الكوتة", "${existing.name} استهلك حصته المحددة")
+                    }
+
                     val commandToSend = existing.pendingCommand
                     val updated = existing.copy(
                         name = body.optString("name", existing.name).trim().ifBlank { existing.name },
-                        usedBytes = body.optLong("usedBytes", existing.usedBytes),
+                        usedBytes = usedBytes,
                         activeMode = activeMode,
                         isOnWifi = body.optBoolean("isOnWifi", true),
+                        isAtHome = isAtHome,
+                        tamperAlert = tamperAlert,
                         hasUsagePermission = body.optBoolean("hasUsagePermission", false),
                         hasVpnPermission = body.optBoolean("hasVpnPermission", false),
                         topApps = topApps,
-                        pendingCommand = null, // delivered once
+                        pendingCommand = null,
                         lastSeenMs = System.currentTimeMillis()
                     )
                     membersMap[deviceId] = updated
                     persistAndEmit()
 
+                    val session = prefs.loadSession()
+                    val effectivePolicy = updated.policy.copy(
+                        routerFingerprints = session.adminRouterFingerprints,
+                        enforceOnlyAtHome = session.adminEnforceOnlyAtHome
+                    )
+
                     val resp = JSONObject().apply {
                         put("ok", true)
                         put("roomName", roomName)
-                        put("policy", policyToJson(updated.policy))
+                        put("policy", policyToJson(effectivePolicy))
                         if (commandToSend != null && commandToSend.type != CommandType.NONE) {
                             put("command", JSONObject().apply {
                                 put("id", commandToSend.id)
@@ -296,6 +320,7 @@ class AdminLanService : Service() {
             sendJson(output, 400, JSONObject().put("ok", false).put("error", "missing_device_id"))
             return
         }
+        val isNew = !membersMap.containsKey(deviceId)
         val existing = membersMap[deviceId]
         val member = (existing ?: RemoteMember(deviceId = deviceId, name = name)).copy(
             name = name,
@@ -304,13 +329,24 @@ class AdminLanService : Service() {
         )
         membersMap[deviceId] = member
         persistAndEmit()
+        if (isNew) {
+            logEvent(this, "join", "انضمام جهاز جديد", "انضم «$name» إلى شبكة «$roomName»")
+        }
+
+        val session = prefs.loadSession()
+        val effectivePolicy = member.policy.copy(
+            routerFingerprints = session.adminRouterFingerprints,
+            enforceOnlyAtHome = session.adminEnforceOnlyAtHome
+        )
 
         val resp = JSONObject().apply {
             put("ok", true)
             put("roomName", roomName)
             put("joinCode", joinCode)
             put("token", token)
-            put("policy", policyToJson(member.policy))
+            put("wifiSsid", session.adminWifiSsid)
+            put("wifiPassword", session.adminWifiPassword)
+            put("policy", policyToJson(effectivePolicy))
         }
         sendJson(output, 200, resp)
     }
@@ -329,9 +365,7 @@ class AdminLanService : Service() {
             val b = input.read()
             if (b < 0) return null
             headerOut.write(b)
-            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
-                break
-            }
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) break
             if (headerOut.size() > 16_384) return null
             prev3 = prev2
             prev2 = prev1
@@ -342,7 +376,6 @@ class AdminLanService : Service() {
         val lines = headerStr.split("\r\n")
         val requestLine = lines.firstOrNull()?.split(" ") ?: return null
         if (requestLine.size < 2) return null
-        val method = requestLine[0]
         val path = requestLine[1].substringBefore('?')
 
         var contentLength = 0
@@ -360,7 +393,7 @@ class AdminLanService : Service() {
             if (n < 0) break
             offset += n
         }
-        return HttpReq(method, path, String(bodyBytes, 0, offset, Charsets.UTF_8))
+        return HttpReq(requestLine[0], path, String(bodyBytes, 0, offset, Charsets.UTF_8))
     }
 
     private fun sendJson(output: OutputStream, status: Int, json: JSONObject) {
@@ -385,6 +418,11 @@ class AdminLanService : Service() {
         put("throttleKbps", p.throttleKbps)
         put("actionOnLimit", p.actionOnLimit.name)
         put("autoEnforce", p.autoEnforce)
+        put("cycle", p.cycle.name)
+        put("resetHour", p.resetHour)
+        put("blockedPackages", JSONArray().apply { p.blockedPackages.forEach { put(it) } })
+        put("routerFingerprints", JSONArray().apply { p.routerFingerprints.forEach { put(it) } })
+        put("enforceOnlyAtHome", p.enforceOnlyAtHome)
     }
 
     private fun persistAndEmit() {
@@ -435,16 +473,15 @@ class AdminLanService : Service() {
         private val _members = MutableStateFlow<List<RemoteMember>>(emptyList())
         val members: StateFlow<List<RemoteMember>> = _members.asStateFlow()
 
+        private val _events = MutableStateFlow<List<EventEntry>>(emptyList())
+        val events: StateFlow<List<EventEntry>> = _events.asStateFlow()
+
         private val _serverState = MutableStateFlow(AdminServerState())
         val serverState: StateFlow<AdminServerState> = _serverState.asStateFlow()
 
         fun start(context: Context) {
             val intent = Intent(context, AdminLanService::class.java).apply { action = ACTION_START }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun stop(context: Context) {
@@ -453,10 +490,24 @@ class AdminLanService : Service() {
         }
 
         fun loadPersistedMembers(context: Context) {
+            val prefs = PrefsManager(context)
             if (membersMap.isEmpty()) {
-                PrefsManager(context).loadAdminMembers().forEach { membersMap[it.deviceId] = it }
+                prefs.loadAdminMembers().forEach { membersMap[it.deviceId] = it }
                 _members.value = membersMap.values.sortedByDescending { it.lastSeenMs }
             }
+            if (_events.value.isEmpty()) {
+                _events.value = prefs.loadEvents()
+            }
+            val s = prefs.loadSession()
+            _serverState.value = _serverState.value.copy(
+                roomName = s.adminRoomName,
+                joinCode = s.adminJoinCode,
+                token = s.adminToken,
+                routerFingerprints = s.adminRouterFingerprints,
+                enforceOnlyAtHome = s.adminEnforceOnlyAtHome,
+                wifiSsid = s.adminWifiSsid,
+                wifiPassword = s.adminWifiPassword
+            )
         }
 
         fun updateMemberPolicy(context: Context, deviceId: String, policy: MemberPolicy) {
@@ -465,6 +516,7 @@ class AdminLanService : Service() {
             val list = membersMap.values.sortedByDescending { it.lastSeenMs }
             PrefsManager(context).saveAdminMembers(list)
             _members.value = list
+            logEvent(context, "policy", "تعديل سياسة", "تم تحديث كوتة وسرعة «${existing.name}» (${policy.cycle.labelAr} / ${policy.actionOnLimit.labelAr})")
         }
 
         fun sendCommand(
@@ -485,13 +537,35 @@ class AdminLanService : Service() {
             val list = membersMap.values.sortedByDescending { it.lastSeenMs }
             PrefsManager(context).saveAdminMembers(list)
             _members.value = list
+            logEvent(context, "command", "أمر فوري", "تم إرسال «${type.labelAr}» إلى «${existing.name}»")
         }
 
         fun removeMember(context: Context, deviceId: String) {
-            membersMap.remove(deviceId)
+            val name = membersMap.remove(deviceId)?.name ?: "جهاز"
             val list = membersMap.values.sortedByDescending { it.lastSeenMs }
             PrefsManager(context).saveAdminMembers(list)
             _members.value = list
+            logEvent(context, "policy", "إزالة جهاز", "تمت إزالة «$name» من الغرفة")
+        }
+
+        fun logEvent(context: Context, type: String, title: String, detail: String) {
+            _events.value = PrefsManager(context).appendEvent(type, title, detail)
+        }
+
+        fun clearEvents(context: Context) {
+            PrefsManager(context).clearEvents()
+            _events.value = emptyList()
+        }
+
+        fun refreshServerMetadata(context: Context) {
+            val s = PrefsManager(context).loadSession()
+            _serverState.value = _serverState.value.copy(
+                hostIp = getLocalWifiIpv4(),
+                routerFingerprints = s.adminRouterFingerprints,
+                enforceOnlyAtHome = s.adminEnforceOnlyAtHome,
+                wifiSsid = s.adminWifiSsid,
+                wifiPassword = s.adminWifiPassword
+            )
         }
 
         fun getLocalWifiIpv4(): String {

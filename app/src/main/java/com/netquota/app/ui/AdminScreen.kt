@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.QrCode2
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,6 +48,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -63,13 +67,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netquota.app.data.CommandType
 import com.netquota.app.data.EnforcementMode
+import com.netquota.app.data.EntertainmentPackages
+import com.netquota.app.data.EventEntry
 import com.netquota.app.data.MemberPolicy
 import com.netquota.app.data.NetworkInvite
+import com.netquota.app.data.QuotaCycle
 import com.netquota.app.data.RemoteMember
 import com.netquota.app.lan.AdminServerState
 import com.netquota.app.lan.QrHelper
@@ -90,153 +98,350 @@ fun AdminScreen(
     adminName: String,
     serverState: AdminServerState,
     members: List<RemoteMember>,
+    events: List<EventEntry>,
     onUpdatePolicy: (deviceId: String, policy: MemberPolicy) -> Unit,
     onSendCommand: (deviceId: String, type: CommandType, message: String, throttleKbps: Int) -> Unit,
     onRemoveMember: (deviceId: String) -> Unit,
+    onAddRouterFingerprint: () -> Unit,
+    onClearRouterFingerprints: () -> Unit,
+    onToggleEnforceHome: (Boolean) -> Unit,
+    onSaveWifiCredentials: (ssid: String, password: String) -> Unit,
+    onClearEvents: () -> Unit,
     onRestartServer: () -> Unit,
     onExitRole: () -> Unit
 ) {
-    var showQrDialog by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableIntStateOf(0) }
     var selectedMemberId by remember { mutableStateOf<String?>(null) }
     val selectedMember = members.firstOrNull { it.deviceId == selectedMemberId }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(BgDark),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .background(BgDark)
         ) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = serverState.roomName.ifBlank { "غرفة الأدمن" },
-                            color = TextPrimary,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "الأدمن: $adminName • كود: ${serverState.joinCode}",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = serverState.roomName.ifBlank { "غرفة الأدمن" },
+                        color = TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "الأدمن: $adminName • كود: ${serverState.joinCode} • v1.0",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Row {
+                    IconButton(onClick = onRestartServer) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "تحديث الخادم", tint = TextSecondary)
                     }
-                    Row {
-                        IconButton(onClick = onRestartServer) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "تحديث الخادم", tint = TextSecondary)
-                        }
-                        IconButton(onClick = onExitRole) {
-                            Icon(Icons.Rounded.Logout, contentDescription = "تغيير الدور", tint = TextSecondary)
-                        }
+                    IconButton(onClick = onExitRole) {
+                        Icon(Icons.Rounded.Logout, contentDescription = "تغيير الدور", tint = TextSecondary)
                     }
                 }
             }
 
-            // Server Status & QR Invite Card
-            item {
-                SectionCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            StatusBadge(
-                                text = if (serverState.isRunning && serverState.hostIp != "0.0.0.0") {
-                                    "متاح على الواي فاي (${serverState.hostIp}:${serverState.port})"
-                                } else {
-                                    "الخادم متوقف / تأكد من الواي فاي"
-                                },
-                                color = if (serverState.isRunning && serverState.hostIp != "0.0.0.0") {
-                                    StatusHealthy
-                                } else {
-                                    StatusWarning
-                                }
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = "الأجهزة المنضمة: ${members.size} (${members.count { it.isOnline }} متصل الآن)",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = { showQrDialog = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary)
-                    ) {
-                        Icon(Icons.Rounded.QrCode2, null, tint = Color(0xFF06101C))
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "عرض كود QR لإضافة جهاز جديد",
-                            color = Color(0xFF06101C),
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-
-            // Members Header
-            item {
-                Text(
-                    "الأجهزة المرتبطة بالشبكة",
-                    color = TextPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+            TabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = SurfaceCard,
+                contentColor = AccentPrimary
+            ) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("الأجهزة (${members.size})", fontSize = 13.sp) }
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("الراوتر و QR", fontSize = 13.sp) }
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    text = { Text("الأحداث (${events.size})", fontSize = 13.sp) }
                 )
             }
 
-            if (members.isEmpty()) {
-                item {
-                    SectionCard {
-                        Text(
-                            "لسه مفيش أجهزة انضمت. افتح التطبيق على موبايل تاني، اكتب الاسم، اختار «انضمام لشبكة»، وامسح كود الـ QR من الزر اللي فوق.",
-                            color = TextSecondary,
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            } else {
-                items(members, key = { it.deviceId }) { member ->
-                    MemberSummaryCard(
-                        member = member,
-                        onClick = { selectedMemberId = member.deviceId }
-                    )
-                }
+            when (selectedTab) {
+                0 -> AdminMembersTab(
+                    serverState = serverState,
+                    members = members,
+                    onShowQr = { selectedTab = 1 },
+                    onSelectMember = { selectedMemberId = it }
+                )
+                1 -> AdminRouterAndQrTab(
+                    serverState = serverState,
+                    onAddRouterFingerprint = onAddRouterFingerprint,
+                    onClearRouterFingerprints = onClearRouterFingerprints,
+                    onToggleEnforceHome = onToggleEnforceHome,
+                    onSaveWifiCredentials = onSaveWifiCredentials
+                )
+                2 -> AdminEventsTab(
+                    events = events,
+                    onClearEvents = onClearEvents
+                )
             }
-        }
-
-        if (showQrDialog) {
-            QrInviteDialog(
-                serverState = serverState,
-                onDismiss = { showQrDialog = false }
-            )
         }
 
         if (selectedMember != null) {
             MemberControlDialog(
                 member = selectedMember,
                 onDismiss = { selectedMemberId = null },
-                onSavePolicy = { policy ->
-                    onUpdatePolicy(selectedMember.deviceId, policy)
-                },
-                onSendCommand = { type, msg, kbps ->
-                    onSendCommand(selectedMember.deviceId, type, msg, kbps)
-                },
+                onSavePolicy = { policy -> onUpdatePolicy(selectedMember.deviceId, policy) },
+                onSendCommand = { type, msg, kbps -> onSendCommand(selectedMember.deviceId, type, msg, kbps) },
                 onRemove = {
                     onRemoveMember(selectedMember.deviceId)
                     selectedMemberId = null
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun AdminMembersTab(
+    serverState: AdminServerState,
+    members: List<RemoteMember>,
+    onShowQr: () -> Unit,
+    onSelectMember: (String) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard {
+                StatusBadge(
+                    text = if (serverState.isRunning && serverState.hostIp != "0.0.0.0") {
+                        "متاح على الواي فاي (${serverState.hostIp}:${serverState.port})"
+                    } else {
+                        "تأكد من اتصال الواي فاي"
+                    },
+                    color = if (serverState.isRunning && serverState.hostIp != "0.0.0.0") StatusHealthy else StatusWarning
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "متصل الآن: ${members.count { it.isOnline }} من ${members.size} • بصمات الراوتر: ${serverState.routerFingerprints.size}",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onShowQr,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary)
+                ) {
+                    Icon(Icons.Rounded.QrCode2, null, tint = Color(0xFF06101C))
+                    Spacer(Modifier.width(8.dp))
+                    Text("إضافة جهاز جديد (QR / كود)", color = Color(0xFF06101C), fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        if (members.isEmpty()) {
+            item {
+                SectionCard {
+                    Text(
+                        "لسه مفيش أجهزة انضمت. افتح تبويب «الراوتر و QR» وامسح الكود من موبايل العضو.",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        } else {
+            items(members, key = { it.deviceId }) { member ->
+                MemberSummaryCard(member = member, onClick = { onSelectMember(member.deviceId) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdminRouterAndQrTab(
+    serverState: AdminServerState,
+    onAddRouterFingerprint: () -> Unit,
+    onClearRouterFingerprints: () -> Unit,
+    onToggleEnforceHome: (Boolean) -> Unit,
+    onSaveWifiCredentials: (String, String) -> Unit
+) {
+    var wifiSsid by remember(serverState.wifiSsid) { mutableStateOf(serverState.wifiSsid) }
+    var wifiPass by remember(serverState.wifiPassword) { mutableStateOf(serverState.wifiPassword) }
+
+    val invite = remember(serverState) {
+        NetworkInvite(
+            roomName = serverState.roomName,
+            joinCode = serverState.joinCode,
+            hostIp = serverState.hostIp,
+            port = serverState.port,
+            token = serverState.token
+        )
+    }
+    val qrBitmap = remember(invite) {
+        QrHelper.generateQrBitmap(QrHelper.encodeInvite(invite), sizePx = 900)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            SectionCard(title = "بوابة الانضمام (QR وكود الغرفة)") {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (qrBitmap != null) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "QR Code",
+                            modifier = Modifier
+                                .size(240.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(10.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text("كود الغرفة: ${serverState.joinCode}", color = AccentPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("IP الأدمن: ${serverState.hostIp}:${serverState.port}", color = TextSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+
+        item {
+            SectionCard(title = "بصمة راوتر المنزل (دعم 2.4G و 5G)") {
+                Text(
+                    "بفضل البصمة، القيود بتقف تلقائي أول ما العضو يطلع بره البيت (Mobile Data أو واي فاي تاني). اتصل بـ 2.4G واضغط إضافة، وبعدها لو عندك 5G اتصل بيها واضغط إضافة تاني!",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("تطبيق القيود على راوتر المنزل فقط", color = TextPrimary, fontSize = 13.sp)
+                    Switch(
+                        checked = serverState.enforceOnlyAtHome,
+                        onCheckedChange = onToggleEnforceHome
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "عدد البصمات المسجلة: ${serverState.routerFingerprints.size} ${if (serverState.routerFingerprints.isNotEmpty()) "(${serverState.routerFingerprints.joinToString(", ")})" else ""}",
+                    color = AccentPrimary,
+                    fontSize = 11.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onAddRouterFingerprint,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary)
+                    ) {
+                        Icon(Icons.Rounded.Fingerprint, null, tint = Color(0xFF06101C), modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("ربط الشبكة الحالية", color = Color(0xFF06101C), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(onClick = onClearRouterFingerprints) {
+                        Text("مسح", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionCard(title = "مشاركة الواي فاي بدون كشف الباسورد (اختياري)") {
+                Text(
+                    "لو كتبت اسم وباسورد الواي فاي هنا، موبايل العضو هيقترح الاتصال تلقائي عبر Android WifiNetworkSuggestion، ولو مسح التطبيق الشبكة بتتشال معاه.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = wifiSsid,
+                    onValueChange = { wifiSsid = it },
+                    label = { Text("اسم شبكة الواي فاي (SSID)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = wifiPass,
+                    onValueChange = { wifiPass = it },
+                    label = { Text("باسورد الواي فاي") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { onSaveWifiCredentials(wifiSsid, wifiPass) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusHealthy)
+                ) {
+                    Text("حفظ بيانات بوابة الواي فاي", color = Color(0xFF06150C), fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdminEventsTab(
+    events: List<EventEntry>,
+    onClearEvents: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("سجل الأحداث والتنبيهات", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                if (events.isNotEmpty()) {
+                    TextButton(onClick = onClearEvents) {
+                        Text("مسح السجل", color = StatusDanger, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        if (events.isEmpty()) {
+            item {
+                SectionCard {
+                    Text("لا توجد أحداث مسجلة حتى الآن.", color = TextSecondary, fontSize = 13.sp)
+                }
+            }
+        } else {
+            item {
+                SectionCard {
+                    events.forEachIndexed { idx, ev ->
+                        EventLogRow(ev)
+                        if (idx < events.lastIndex) {
+                            HorizontalDivider(color = BorderSubtle.copy(alpha = 0.5f))
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -253,7 +458,7 @@ private fun MemberSummaryCard(member: RemoteMember, onClick: () -> Unit) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(SurfaceCard)
-            .border(1.dp, BorderSubtle, RoundedCornerShape(16.dp))
+            .border(1.dp, if (member.tamperAlert) StatusDanger else BorderSubtle, RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
             .padding(16.dp)
     ) {
@@ -273,13 +478,16 @@ private fun MemberSummaryCard(member: RemoteMember, onClick: () -> Unit) {
                 Column {
                     Text(member.name, color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        "${formatBytes(member.usedBytes)} / ${formatBytes(limit)}",
+                        "${formatBytes(member.usedBytes)} / ${formatBytes(limit)} • ${member.policy.cycle.labelAr}",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
                 }
             }
-            StatusBadge(text = member.activeMode.labelAr, color = statusColor)
+            StatusBadge(
+                text = if (!member.isAtHome) "خارج البيت" else member.activeMode.labelAr,
+                color = if (!member.isAtHome) TextSecondary else statusColor
+            )
         }
 
         Spacer(Modifier.height(10.dp))
@@ -293,84 +501,15 @@ private fun MemberSummaryCard(member: RemoteMember, onClick: () -> Unit) {
             trackColor = SurfaceElevated
         )
 
-        if (!member.hasUsagePermission || !member.hasVpnPermission) {
+        if (member.tamperAlert) {
             Spacer(Modifier.height(6.dp))
-            Text(
-                "تنبيه: ينقص الجهاز بعض الصلاحيات (اضغط للتفاصيل)",
-                color = StatusWarning,
-                fontSize = 11.sp
-            )
+            Text("⚠ تنبيه: تم سحب صلاحية الحماية على هذا الجهاز!", color = StatusDanger, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         } else if (member.topApps.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             val top = member.topApps.first()
-            Text(
-                "أكثر استهلاك: ${top.appName} (${formatBytes(top.bytes)}) • اضغط للتحكم",
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
+            Text("أكثر استهلاك: ${top.appName} (${formatBytes(top.bytes)}) • اضغط للتحكم", color = TextSecondary, fontSize = 11.sp)
         }
     }
-}
-
-@Composable
-private fun QrInviteDialog(serverState: AdminServerState, onDismiss: () -> Unit) {
-    val invite = remember(serverState) {
-        NetworkInvite(
-            roomName = serverState.roomName,
-            joinCode = serverState.joinCode,
-            hostIp = serverState.hostIp,
-            port = serverState.port,
-            token = serverState.token
-        )
-    }
-    val qrBitmap = remember(invite) {
-        QrHelper.generateQrBitmap(QrHelper.encodeInvite(invite), sizePx = 900)
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = SurfaceCard,
-        title = {
-            Text("كود الانضمام لشبكة «${serverState.roomName}»", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                if (qrBitmap != null) {
-                    Image(
-                        bitmap = qrBitmap.asImageBitmap(),
-                        contentDescription = "QR Code",
-                        modifier = Modifier
-                            .size(256.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.White)
-                            .padding(10.dp)
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                Text("كود الغرفة: ${serverState.joinCode}", color = AccentPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "عنوان الأدمن (للاتصال اليدوي عند الحاجة): ${serverState.hostIp}",
-                    color = TextPrimary,
-                    fontSize = 12.sp
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "تأكد أن الجهازين متصلين بنفس شبكة الواي فاي.",
-                    color = TextSecondary,
-                    fontSize = 11.sp
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("إغلاق", color = AccentPrimary)
-            }
-        }
-    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -386,7 +525,10 @@ private fun MemberControlDialog(
     var throttleKbps by remember(member.deviceId) { mutableIntStateOf(member.policy.throttleKbps) }
     var actionMode by remember(member.deviceId) { mutableStateOf(member.policy.actionOnLimit) }
     var autoEnforce by remember(member.deviceId) { mutableStateOf(member.policy.autoEnforce) }
-    var alertText by remember { mutableStateOf("قربت تخلص حصتك اليومية!") }
+    var cycle by remember(member.deviceId) { mutableStateOf(member.policy.cycle) }
+    var resetHour by remember(member.deviceId) { mutableIntStateOf(member.policy.resetHour) }
+    var blockedPackages by remember(member.deviceId) { mutableStateOf(member.policy.blockedPackages) }
+    var alertText by remember { mutableStateOf("قربت تخلص حصتك!") }
 
     val limitOptions = listOf(
         100L * 1024 * 1024 to "100 MB",
@@ -410,11 +552,7 @@ private fun MemberControlDialog(
             ) {
                 Column {
                     Text(member.name, color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        "${formatBytes(member.usedBytes)} / ${formatBytes(member.policy.dailyLimitBytes)}",
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
+                    Text("${formatBytes(member.usedBytes)} / ${formatBytes(member.policy.dailyLimitBytes)}", color = TextSecondary, fontSize = 12.sp)
                 }
                 IconButton(onClick = onRemove) {
                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "إزالة", tint = StatusDanger)
@@ -429,10 +567,7 @@ private fun MemberControlDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("تحكم فوري عن بُعد:", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
                         onClick = { onSendCommand(CommandType.RESTORE, "", throttleKbps) },
                         colors = ButtonDefaults.buttonColors(containerColor = StatusHealthy),
@@ -497,7 +632,28 @@ private fun MemberControlDialog(
 
                 HorizontalDivider(color = BorderSubtle)
 
-                Text("الحد اليومي:", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text("دورة التجديد التلقائي:", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    QuotaCycle.entries.forEach { c ->
+                        FilterChip(
+                            selected = cycle == c,
+                            onClick = { cycle = c },
+                            label = { Text(c.labelAr, fontSize = 11.sp) }
+                        )
+                    }
+                }
+                Text("ساعة التصفير: $resetHour:00", color = TextSecondary, fontSize = 12.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0, 4, 8, 12, 18).forEach { h ->
+                        FilterChip(
+                            selected = resetHour == h,
+                            onClick = { resetHour = h },
+                            label = { Text("$h:00", fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                Text("الحد الأقصى للباقة:", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     limitOptions.forEach { (bytes, label) ->
                         FilterChip(
@@ -524,7 +680,7 @@ private fun MemberControlDialog(
                     }
                 }
 
-                Text("عند انتهاء الكوتة:", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text("الإجراء عند انتهاء الكوتة:", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         EnforcementMode.ALERT_ONLY,
@@ -540,6 +696,27 @@ private fun MemberControlDialog(
                     }
                 }
 
+                Text("تطبيقات الترفيه المحظورة (عند قفل الترفيه):", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                EntertainmentPackages.catalog.forEach { app ->
+                    val checked = blockedPackages.contains(app.packageName)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                blockedPackages = if (checked) blockedPackages - app.packageName else blockedPackages + app.packageName
+                            },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                blockedPackages = if (isChecked) blockedPackages + app.packageName else blockedPackages - app.packageName
+                            }
+                        )
+                        Text(app.labelAr, color = TextPrimary, fontSize = 12.sp)
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -552,11 +729,14 @@ private fun MemberControlDialog(
                 Button(
                     onClick = {
                         onSavePolicy(
-                            MemberPolicy(
+                            member.policy.copy(
                                 dailyLimitBytes = limitBytes,
                                 throttleKbps = throttleKbps,
                                 actionOnLimit = actionMode,
-                                autoEnforce = autoEnforce
+                                autoEnforce = autoEnforce,
+                                cycle = cycle,
+                                resetHour = resetHour,
+                                blockedPackages = blockedPackages
                             )
                         )
                         onDismiss()
@@ -574,10 +754,7 @@ private fun MemberControlDialog(
                     Text("لا توجد بيانات تطبيقات بعد.", color = TextSecondary, fontSize = 12.sp)
                 } else {
                     member.topApps.forEach { app ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(app.appName, color = TextPrimary, fontSize = 12.sp)
                             Text(formatBytes(app.bytes), color = AccentPrimary, fontSize = 12.sp)
                         }
@@ -586,9 +763,7 @@ private fun MemberControlDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("إغلاق", color = TextSecondary)
-            }
+            TextButton(onClick = onDismiss) { Text("إغلاق", color = TextSecondary) }
         }
     )
 }

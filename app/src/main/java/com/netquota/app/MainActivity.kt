@@ -2,9 +2,6 @@ package com.netquota.app
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -13,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,12 +19,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.netquota.app.data.CommandType
-import com.netquota.app.data.EnforcementMode
-import com.netquota.app.data.InstantCommand
+import com.netquota.app.background.MemberWatcherService
+import com.netquota.app.background.QuotaRenewalScheduler
+import com.netquota.app.background.QuotaWatchdogWorker
+import com.netquota.app.data.MemberPolicy
 import com.netquota.app.data.NetworkInvite
 import com.netquota.app.data.PrefsManager
 import com.netquota.app.data.RoomSession
@@ -34,7 +32,9 @@ import com.netquota.app.data.UserRole
 import com.netquota.app.lan.AdminLanService
 import com.netquota.app.lan.MemberLanClient
 import com.netquota.app.lan.QrHelper
+import com.netquota.app.network.NetworkFingerprintHelper
 import com.netquota.app.network.UsageTracker
+import com.netquota.app.network.WifiProvisioner
 import com.netquota.app.ui.AdminScreen
 import com.netquota.app.ui.MemberScreen
 import com.netquota.app.ui.MemberUiState
@@ -62,15 +62,11 @@ class MainActivity : ComponentActivity() {
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {
-        refreshMemberLocalState()
-    }
+    ) { refreshMemberLocalState() }
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {
-        refreshMemberLocalState()
-    }
+    ) { refreshMemberLocalState() }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -87,8 +83,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = PrefsManager(this)
-        ensureAlertChannel()
         session = prefs.loadSession()
+        QuotaWatchdogWorker.enqueue(this)
 
         when (session.role) {
             UserRole.ADMIN -> {
@@ -96,10 +92,13 @@ class MainActivity : ComponentActivity() {
                 AdminLanService.start(this)
             }
             UserRole.MEMBER -> {
+                val cfg = prefs.loadConfig()
+                MemberWatcherService.start(this)
+                QuotaRenewalScheduler.scheduleNext(this, cfg.cycle, cfg.resetHour)
                 memberUi = memberUi.copy(
                     displayName = session.displayName,
                     roomName = session.memberInvite?.roomName.orEmpty(),
-                    config = prefs.loadConfig()
+                    config = cfg
                 )
             }
             UserRole.NONE -> Unit
@@ -118,9 +117,7 @@ class MainActivity : ComponentActivity() {
                                 showQrScanner = false
                                 showManualJoinInitial = true
                             },
-                            onClose = {
-                                showQrScanner = false
-                            }
+                            onClose = { showQrScanner = false }
                         )
                     }
 
@@ -136,6 +133,7 @@ class MainActivity : ComponentActivity() {
                                 prefs.saveDisplayName(displayName)
                                 prefs.saveAdminRoom(roomName = roomName, joinCode = code, token = token)
                                 AdminLanService.loadPersistedMembers(this)
+                                AdminLanService.logEvent(this, "join", "إنشاء غرفة", "تم إنشاء غرفة «$roomName» بكود $code")
                                 AdminLanService.start(this)
                                 session = prefs.loadSession()
                             },
@@ -162,10 +160,12 @@ class MainActivity : ComponentActivity() {
                     session.role == UserRole.ADMIN -> {
                         val serverState by AdminLanService.serverState.collectAsState()
                         val members by AdminLanService.members.collectAsState()
+                        val events by AdminLanService.events.collectAsState()
                         AdminScreen(
                             adminName = session.displayName,
                             serverState = serverState,
                             members = members,
+                            events = events,
                             onUpdatePolicy = { deviceId, policy ->
                                 AdminLanService.updateMemberPolicy(this, deviceId, policy)
                             },
@@ -175,8 +175,37 @@ class MainActivity : ComponentActivity() {
                             onRemoveMember = { deviceId ->
                                 AdminLanService.removeMember(this, deviceId)
                             },
+                            onAddRouterFingerprint = {
+                                val fp = NetworkFingerprintHelper.getCurrentWifiFingerprint(this)
+                                if (fp != null) {
+                                    prefs.addAdminRouterFingerprint(fp)
+                                    AdminLanService.refreshServerMetadata(this)
+                                    AdminLanService.logEvent(this, "router", "ربط راوتر منزل", "تم حفظ بصمة الشبكة: $fp")
+                                    Toast.makeText(this, "تم حفظ بصمة الراوتر ($fp)", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(this, "تأكد إنك متصل بواي فاي المنزل الأول", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onClearRouterFingerprints = {
+                                prefs.clearAdminRouterFingerprints()
+                                AdminLanService.refreshServerMetadata(this)
+                                AdminLanService.logEvent(this, "router", "مسح البصمات", "تم مسح بصمات راوتر المنزل")
+                            },
+                            onToggleEnforceHome = { enabled ->
+                                prefs.saveAdminEnforceHome(enabled)
+                                AdminLanService.refreshServerMetadata(this)
+                            },
+                            onSaveWifiCredentials = { ssid, pass ->
+                                prefs.saveAdminWifiCredentials(ssid, pass)
+                                AdminLanService.refreshServerMetadata(this)
+                                Toast.makeText(this, "تم حفظ بيانات بوابة الواي فاي", Toast.LENGTH_SHORT).show()
+                            },
+                            onClearEvents = {
+                                AdminLanService.clearEvents(this)
+                            },
                             onRestartServer = {
                                 AdminLanService.start(this)
+                                AdminLanService.refreshServerMetadata(this)
                             },
                             onExitRole = {
                                 AdminLanService.stop(this)
@@ -188,17 +217,25 @@ class MainActivity : ComponentActivity() {
 
                     else -> {
                         val vpnRuntime by QuotaVpnService.state.collectAsState()
+                        val watcherSnap by MemberWatcherService.snapshot.collectAsState()
 
                         LaunchedEffect(session.memberInvite) {
                             while (session.role == UserRole.MEMBER) {
-                                memberSyncTick()
-                                delay(3_000)
+                                refreshMemberLocalStateSuspend()
+                                delay(4_000)
                             }
                         }
 
                         MemberScreen(
-                            state = memberUi.copy(vpnState = vpnRuntime),
-                            onRefresh = { lifecycleScope.launch { memberSyncTick() } },
+                            state = memberUi.copy(
+                                vpnState = vpnRuntime,
+                                connectedToAdmin = watcherSnap.connectedToAdmin,
+                                roomName = watcherSnap.roomName.ifBlank { memberUi.roomName },
+                                isAtHome = watcherSnap.isAtHome,
+                                usedBytes = watcherSnap.usedBytes.takeIf { it > 0 } ?: memberUi.usedBytes,
+                                lastAdminMessage = watcherSnap.lastAdminMessage ?: memberUi.lastAdminMessage
+                            ),
+                            onRefresh = { lifecycleScope.launch { refreshMemberLocalStateSuspend() } },
                             onRequestUsagePermission = {
                                 runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
                             },
@@ -211,6 +248,7 @@ class MainActivity : ComponentActivity() {
                             onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
                             onLeaveRoom = {
                                 QuotaVpnService.stop(this)
+                                MemberWatcherService.stop(this)
                                 prefs.clearRole()
                                 session = prefs.loadSession()
                                 joinError = null
@@ -292,8 +330,7 @@ class MainActivity : ComponentActivity() {
             withContext(Dispatchers.Main) {
                 isJoining = false
                 if (res.connected) {
-                    val finalInvite = res.resolvedInvite ?: invite
-                    onJoinSuccess(finalInvite, cleanName, res.policy)
+                    onJoinSuccess(res.resolvedInvite ?: invite, cleanName, res.policy)
                 } else {
                     joinError = "تعذّر الاتصال بموبايل الأدمن (${invite.hostIp}:${invite.port}). تأكد إن الجهازين على نفس الواي فاي."
                     showManualJoinInitial = true
@@ -302,22 +339,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun onJoinSuccess(
-        invite: NetworkInvite,
-        cleanName: String,
-        policy: com.netquota.app.data.MemberPolicy?
-    ) {
+    private fun onJoinSuccess(invite: NetworkInvite, cleanName: String, policy: MemberPolicy?) {
         policy?.let { prefs.applyRemotePolicy(it) }
         prefs.saveMemberInvite(invite)
+        if (invite.wifiSsid.isNotBlank()) {
+            WifiProvisioner.suggestHomeWifi(this, invite.wifiSsid, invite.wifiPassword)
+        }
+        val cfg = prefs.loadConfig()
+        QuotaRenewalScheduler.scheduleNext(this, cfg.cycle, cfg.resetHour)
+        MemberWatcherService.start(this)
         session = prefs.loadSession()
         showManualJoinInitial = false
         memberUi = memberUi.copy(
             displayName = cleanName,
             roomName = invite.roomName,
             connectedToAdmin = true,
-            config = prefs.loadConfig()
+            config = cfg
         )
-        if (VpnService.prepare(this@MainActivity) != null) {
+        if (VpnService.prepare(this) != null) {
             requestVpnPermission()
         }
     }
@@ -328,14 +367,13 @@ class MainActivity : ComponentActivity() {
             refreshMemberLocalState()
         } else if (session.role == UserRole.ADMIN) {
             AdminLanService.start(this)
+            AdminLanService.refreshServerMetadata(this)
         }
     }
 
     private fun requestVpnPermission() {
         val intent = VpnService.prepare(this)
-        if (intent != null) {
-            vpnPermissionLauncher.launch(intent)
-        }
+        if (intent != null) vpnPermissionLauncher.launch(intent)
     }
 
     @SuppressLint("BatteryLife")
@@ -348,13 +386,8 @@ class MainActivity : ComponentActivity() {
 
     private fun hasNotificationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            true
-        }
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
     }
 
     private fun hasBatteryExemption(): Boolean {
@@ -363,27 +396,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshMemberLocalState() {
-        val cfg = prefs.loadConfig()
-        val hasUsage = UsageTracker.hasUsageStatsPermission(this)
-        val hasVpn = VpnService.prepare(this) == null
-        val onWifi = UsageTracker.isOnWifi(this)
-        val used = if (hasUsage) UsageTracker.getWifiUsageBytes(this, cfg.resetBaselineTimeMs) else 0L
-        val top = if (hasUsage) UsageTracker.getTopWifiApps(this, cfg.resetBaselineTimeMs) else emptyList()
-
-        memberUi = memberUi.copy(
-            config = cfg,
-            hasUsagePermission = hasUsage,
-            hasVpnPermission = hasVpn,
-            hasNotificationPermission = hasNotificationPermission(),
-            hasBatteryExemption = hasBatteryExemption(),
-            isOnWifi = onWifi,
-            usedBytes = used,
-            topApps = top
-        )
+        lifecycleScope.launch { refreshMemberLocalStateSuspend() }
     }
 
-    private suspend fun memberSyncTick() {
-        val invite = session.memberInvite ?: return
+    private suspend fun refreshMemberLocalStateSuspend() {
         withContext(Dispatchers.IO) {
             val cfg = prefs.loadConfig()
             val hasUsage = UsageTracker.hasUsageStatsPermission(this@MainActivity)
@@ -391,120 +407,23 @@ class MainActivity : ComponentActivity() {
             val onWifi = UsageTracker.isOnWifi(this@MainActivity)
             val used = if (hasUsage) UsageTracker.getWifiUsageBytes(this@MainActivity, cfg.resetBaselineTimeMs) else 0L
             val top = if (hasUsage) UsageTracker.getTopWifiApps(this@MainActivity, cfg.resetBaselineTimeMs) else emptyList()
-            val activeMode = QuotaVpnService.state.value.activeMode
-
-            val res = MemberLanClient.sendHeartbeat(
-                invite = invite,
-                deviceId = session.deviceId,
-                displayName = session.displayName,
-                usedBytes = used,
-                activeMode = activeMode,
-                isOnWifi = onWifi,
-                hasUsagePermission = hasUsage,
-                hasVpnPermission = hasVpn,
-                topApps = top
-            )
+            val h7 = if (hasUsage) UsageTracker.getDailyUsageHistory(this@MainActivity, 7) else emptyList()
+            val h30 = if (hasUsage) UsageTracker.getDailyUsageHistory(this@MainActivity, 30) else emptyList()
 
             withContext(Dispatchers.Main) {
-                var effectiveCfg = cfg
-                if (res.connected && res.policy != null) {
-                    prefs.applyRemotePolicy(res.policy)
-                    effectiveCfg = prefs.loadConfig()
-                    if (QuotaVpnService.state.value.activeMode == EnforcementMode.THROTTLE &&
-                        QuotaVpnService.state.value.throttleKbps != effectiveCfg.throttleKbps
-                    ) {
-                        QuotaVpnService.updateThrottleRate(this@MainActivity, effectiveCfg.throttleKbps)
-                    }
-                }
-
                 memberUi = memberUi.copy(
-                    displayName = session.displayName,
-                    roomName = res.roomName.ifBlank { invite.roomName },
-                    connectedToAdmin = res.connected,
-                    config = effectiveCfg,
+                    config = cfg,
                     hasUsagePermission = hasUsage,
                     hasVpnPermission = hasVpn,
                     hasNotificationPermission = hasNotificationPermission(),
                     hasBatteryExemption = hasBatteryExemption(),
                     isOnWifi = onWifi,
                     usedBytes = used,
-                    topApps = top
-                )
-
-                val cmd = res.command
-                if (cmd != null && cmd.id != 0L && cmd.id != prefs.getLastHandledCommandId()) {
-                    prefs.saveLastHandledCommandId(cmd.id)
-                    handleAdminCommand(cmd)
-                }
-
-                if (effectiveCfg.autoEnforce && onWifi && hasUsage && hasVpn && used >= effectiveCfg.dailyLimitBytes) {
-                    if (QuotaVpnService.state.value.activeMode == EnforcementMode.OFF &&
-                        effectiveCfg.quotaActionMode != EnforcementMode.OFF
-                    ) {
-                        QuotaVpnService.applyMode(this@MainActivity, effectiveCfg.quotaActionMode, effectiveCfg.throttleKbps)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun handleAdminCommand(cmd: InstantCommand) {
-        val kbps = cmd.throttleKbps.coerceIn(32, 10_000)
-        when (cmd.type) {
-            CommandType.RESTORE -> QuotaVpnService.stop(this)
-            CommandType.THROTTLE -> {
-                prefs.saveThrottleKbps(kbps)
-                if (VpnService.prepare(this) == null) {
-                    QuotaVpnService.applyMode(this, EnforcementMode.THROTTLE, kbps)
-                }
-            }
-            CommandType.BLOCK_ENTERTAINMENT -> {
-                if (VpnService.prepare(this) == null) {
-                    QuotaVpnService.applyMode(this, EnforcementMode.BLOCK_ENTERTAINMENT, kbps)
-                }
-            }
-            CommandType.BLOCK_ALL -> {
-                if (VpnService.prepare(this) == null) {
-                    QuotaVpnService.applyMode(this, EnforcementMode.BLOCK_ALL, kbps)
-                }
-            }
-            CommandType.ALERT -> {
-                val msg = cmd.message.ifBlank { "تنبيه من الأدمن بخصوص استهلاك الباقة." }
-                memberUi = memberUi.copy(lastAdminMessage = msg)
-                showAdminAlertNotification(msg)
-            }
-            CommandType.RESET_COUNTER -> {
-                val newBase = prefs.resetBaselineNow()
-                memberUi = memberUi.copy(
-                    config = memberUi.config.copy(resetBaselineTimeMs = newBase),
-                    usedBytes = 0L,
-                    topApps = emptyList()
+                    topApps = top,
+                    history7Days = h7,
+                    history30Days = h30
                 )
             }
-            CommandType.NONE -> Unit
         }
-    }
-
-    private fun showAdminAlertNotification(message: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val n = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setContentTitle("تنبيه من الأدمن — NetQuota")
-            .setContentText(message)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .build()
-        nm.notify((System.currentTimeMillis() and 0xFFFF).toInt(), n)
-    }
-
-    private fun ensureAlertChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(ALERT_CHANNEL_ID, "تنبيهات الأدمن", NotificationManager.IMPORTANCE_HIGH)
-        )
-    }
-
-    companion object {
-        private const val ALERT_CHANNEL_ID = "netquota_admin_alerts"
     }
 }
