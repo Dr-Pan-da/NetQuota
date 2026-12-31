@@ -324,7 +324,7 @@ private fun QrInviteDialog(serverState: AdminServerState, onDismiss: () -> Unit)
         )
     }
     val qrBitmap = remember(invite) {
-        QrHelper.generateQrBitmap(QrHelper.encodeInvite(invite), sizePx = 640)
+        QrHelper.generateQrBitmap(QrHelper.encodeInvite(invite), sizePx = 900)
     }
 
     AlertDialog(
@@ -343,18 +343,25 @@ private fun QrInviteDialog(serverState: AdminServerState, onDismiss: () -> Unit)
                         bitmap = qrBitmap.asImageBitmap(),
                         contentDescription = "QR Code",
                         modifier = Modifier
-                            .size(220.dp)
+                            .size(256.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color.White)
-                            .padding(8.dp)
+                            .padding(10.dp)
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-                Text("كود الغرفة: ${serverState.joinCode}", color = AccentPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(12.dp))
+                Text("كود الغرفة: ${serverState.joinCode}", color = AccentPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "عنوان الأدمن (للاتصال اليدوي عند الحاجة): ${serverState.hostIp}",
+                    color = TextPrimary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(4.dp))
                 Text(
                     "تأكد أن الجهازين متصلين بنفس شبكة الواي فاي.",
                     color = TextSecondary,
-                    fontSize = 12.sp
+                    fontSize = 11.sp
                 )
             }
         },

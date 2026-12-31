@@ -24,11 +24,10 @@ import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import com.netquota.app.data.CommandType
 import com.netquota.app.data.EnforcementMode
 import com.netquota.app.data.InstantCommand
+import com.netquota.app.data.NetworkInvite
 import com.netquota.app.data.PrefsManager
 import com.netquota.app.data.RoomSession
 import com.netquota.app.data.UserRole
@@ -40,6 +39,7 @@ import com.netquota.app.ui.AdminScreen
 import com.netquota.app.ui.MemberScreen
 import com.netquota.app.ui.MemberUiState
 import com.netquota.app.ui.OnboardingScreen
+import com.netquota.app.ui.QrScannerScreen
 import com.netquota.app.ui.theme.NetQuotaTheme
 import com.netquota.app.vpn.QuotaVpnService
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +55,9 @@ class MainActivity : ComponentActivity() {
     private var session by mutableStateOf(RoomSession())
     private var memberUi by mutableStateOf(MemberUiState())
     private var joinError by mutableStateOf<String?>(null)
+    private var isJoining by mutableStateOf(false)
+    private var showQrScanner by mutableStateOf(false)
+    private var showManualJoinInitial by mutableStateOf(false)
     private var pendingDisplayNameForScan: String = ""
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -69,43 +72,15 @@ class MainActivity : ComponentActivity() {
         refreshMemberLocalState()
     }
 
-    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
-        val raw = result.contents
-        if (raw.isNullOrBlank()) return@registerForActivityResult
-        val invite = QrHelper.decodeInvite(raw)
-        if (invite == null) {
-            joinError = "كود الـ QR غير صالح. تأكد إنك بتمسح كود من تطبيق NetQuota."
-            return@registerForActivityResult
-        }
-        val cleanName = pendingDisplayNameForScan.trim().ifBlank { session.displayName.ifBlank { "عضو" } }
-        prefs.saveDisplayName(cleanName)
-        joinError = null
-
-        lifecycleScope.launch(Dispatchers.IO) {
-            val res = MemberLanClient.joinRoom(
-                invite = invite,
-                deviceId = prefs.getOrCreateDeviceId(),
-                displayName = cleanName
-            )
-            withContext(Dispatchers.Main) {
-                if (res.connected) {
-                    res.policy?.let { prefs.applyRemotePolicy(it) }
-                    prefs.saveMemberInvite(invite)
-                    session = prefs.loadSession()
-                    memberUi = memberUi.copy(
-                        displayName = cleanName,
-                        roomName = invite.roomName,
-                        connectedToAdmin = true,
-                        config = prefs.loadConfig()
-                    )
-                    // Prompt VPN permission once right after joining
-                    if (VpnService.prepare(this@MainActivity) != null) {
-                        requestVpnPermission()
-                    }
-                } else {
-                    joinError = "تعذّر الاتصال بموبايل الأدمن (${invite.hostIp}:${invite.port}). تأكد إن الجهازين على نفس الواي فاي."
-                }
-            }
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            joinError = null
+            showQrScanner = true
+        } else {
+            joinError = "لم يتم منح صلاحية الكاميرا. يمكنك إدخال كود الغرفة يدوياً."
+            showManualJoinInitial = true
         }
     }
 
@@ -132,14 +107,32 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             NetQuotaTheme {
-                when (session.role) {
-                    UserRole.NONE -> {
+                when {
+                    showQrScanner -> {
+                        QrScannerScreen(
+                            onQrDetected = { raw ->
+                                showQrScanner = false
+                                handleScannedQr(raw)
+                            },
+                            onSwitchToManual = {
+                                showQrScanner = false
+                                showManualJoinInitial = true
+                            },
+                            onClose = {
+                                showQrScanner = false
+                            }
+                        )
+                    }
+
+                    session.role == UserRole.NONE -> {
                         OnboardingScreen(
                             initialName = session.displayName,
                             joinError = joinError,
+                            isJoining = isJoining,
+                            initialShowManualJoin = showManualJoinInitial,
                             onCreateAdminRoom = { displayName, roomName ->
                                 val code = "NQ-${Random.nextInt(1000, 9999)}"
-                                val token = UUID.randomUUID().toString().replace("-", "").take(16)
+                                val token = UUID.randomUUID().toString().replace("-", "").take(12)
                                 prefs.saveDisplayName(displayName)
                                 prefs.saveAdminRoom(roomName = roomName, joinCode = code, token = token)
                                 AdminLanService.loadPersistedMembers(this)
@@ -148,18 +141,25 @@ class MainActivity : ComponentActivity() {
                             },
                             onScanQrAsMember = { displayName ->
                                 pendingDisplayNameForScan = displayName
-                                val opts = ScanOptions().apply {
-                                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                    setPrompt("وجّه الكاميرا نحو كود QR على موبايل الأدمن")
-                                    setBeepEnabled(false)
-                                    setOrientationLocked(true)
+                                prefs.saveDisplayName(displayName)
+                                if (ContextCompat.checkSelfPermission(
+                                        this,
+                                        Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    joinError = null
+                                    showQrScanner = true
+                                } else {
+                                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                 }
-                                qrScanLauncher.launch(opts)
+                            },
+                            onJoinByCode = { displayName, joinCode, manualIp ->
+                                handleManualJoin(displayName, joinCode, manualIp)
                             }
                         )
                     }
 
-                    UserRole.ADMIN -> {
+                    session.role == UserRole.ADMIN -> {
                         val serverState by AdminLanService.serverState.collectAsState()
                         val members by AdminLanService.members.collectAsState()
                         AdminScreen(
@@ -186,7 +186,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    UserRole.MEMBER -> {
+                    else -> {
                         val vpnRuntime by QuotaVpnService.state.collectAsState()
 
                         LaunchedEffect(session.memberInvite) {
@@ -214,11 +214,111 @@ class MainActivity : ComponentActivity() {
                                 prefs.clearRole()
                                 session = prefs.loadSession()
                                 joinError = null
+                                showManualJoinInitial = false
                             }
                         )
                     }
                 }
             }
+        }
+    }
+
+    private fun handleScannedQr(raw: String) {
+        val invite = QrHelper.decodeInvite(raw)
+        if (invite == null) {
+            joinError = "كود الـ QR غير صالح. تأكد إنك بتمسح كود من تطبيق NetQuota أو أدخل الكود يدوياً."
+            showManualJoinInitial = true
+            return
+        }
+        val cleanName = pendingDisplayNameForScan.trim().ifBlank { session.displayName.ifBlank { "عضو" } }
+        prefs.saveDisplayName(cleanName)
+        joinWithInvite(invite, cleanName)
+    }
+
+    private fun handleManualJoin(displayName: String, joinCode: String, manualIp: String) {
+        val cleanName = displayName.trim()
+        val cleanCode = joinCode.trim()
+        prefs.saveDisplayName(cleanName)
+        joinError = null
+        isJoining = true
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = if (manualIp.isNotBlank()) {
+                MemberLanClient.joinByCode(
+                    hostIp = manualIp,
+                    port = 8787,
+                    joinCode = cleanCode,
+                    deviceId = prefs.getOrCreateDeviceId(),
+                    displayName = cleanName
+                )
+            } else {
+                val discovered = MemberLanClient.discoverAdminByCode(cleanCode)
+                if (discovered == null) {
+                    withContext(Dispatchers.Main) {
+                        isJoining = false
+                        joinError = "لم يتم العثور على غرفة بالكود ($cleanCode) على الواي فاي. تأكد أن الأدمن مفتوح وعلى نفس الشبكة، أو اضغط «أدخل IP الأدمن»."
+                    }
+                    return@launch
+                }
+                MemberLanClient.joinRoom(
+                    invite = discovered,
+                    deviceId = prefs.getOrCreateDeviceId(),
+                    displayName = cleanName
+                )
+            }
+
+            withContext(Dispatchers.Main) {
+                isJoining = false
+                if (res.connected && res.resolvedInvite != null) {
+                    onJoinSuccess(res.resolvedInvite, cleanName, res.policy)
+                } else if (res.error == "invalid_code") {
+                    joinError = "كود الغرفة غير صحيح. تأكد من الكود الظاهر على موبايل الأدمن."
+                } else {
+                    joinError = "تعذّر الاتصال بالأدمن. تأكد إن الجهازين على نفس الواي فاي وإن الكود و IP صحيحان."
+                }
+            }
+        }
+    }
+
+    private fun joinWithInvite(invite: NetworkInvite, cleanName: String) {
+        joinError = null
+        isJoining = true
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = MemberLanClient.joinRoom(
+                invite = invite,
+                deviceId = prefs.getOrCreateDeviceId(),
+                displayName = cleanName
+            )
+            withContext(Dispatchers.Main) {
+                isJoining = false
+                if (res.connected) {
+                    val finalInvite = res.resolvedInvite ?: invite
+                    onJoinSuccess(finalInvite, cleanName, res.policy)
+                } else {
+                    joinError = "تعذّر الاتصال بموبايل الأدمن (${invite.hostIp}:${invite.port}). تأكد إن الجهازين على نفس الواي فاي."
+                    showManualJoinInitial = true
+                }
+            }
+        }
+    }
+
+    private fun onJoinSuccess(
+        invite: NetworkInvite,
+        cleanName: String,
+        policy: com.netquota.app.data.MemberPolicy?
+    ) {
+        policy?.let { prefs.applyRemotePolicy(it) }
+        prefs.saveMemberInvite(invite)
+        session = prefs.loadSession()
+        showManualJoinInitial = false
+        memberUi = memberUi.copy(
+            displayName = cleanName,
+            roomName = invite.roomName,
+            connectedToAdmin = true,
+            config = prefs.loadConfig()
+        )
+        if (VpnService.prepare(this@MainActivity) != null) {
+            requestVpnPermission()
         }
     }
 
@@ -337,7 +437,6 @@ class MainActivity : ComponentActivity() {
                     handleAdminCommand(cmd)
                 }
 
-                // Auto-enforce quota locally when on Wi-Fi
                 if (effectiveCfg.autoEnforce && onWifi && hasUsage && hasVpn && used >= effectiveCfg.dailyLimitBytes) {
                     if (QuotaVpnService.state.value.activeMode == EnforcementMode.OFF &&
                         effectiveCfg.quotaActionMode != EnforcementMode.OFF

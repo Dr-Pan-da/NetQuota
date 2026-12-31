@@ -28,6 +28,8 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -49,6 +51,7 @@ data class AdminServerState(
 class AdminLanService : Service() {
 
     private var serverSocket: ServerSocket? = null
+    private var discoverySocket: DatagramSocket? = null
     private val running = AtomicBoolean(false)
     private val executor = Executors.newCachedThreadPool()
     private lateinit var prefs: PrefsManager
@@ -123,24 +126,63 @@ class AdminLanService : Service() {
                 try {
                     val client = ss.accept()
                     client.soTimeout = 10_000
-                    executor.execute { handleHttpClient(client, roomName, token) }
+                    executor.execute { handleHttpClient(client, roomName, joinCode, token) }
                 } catch (_: Exception) {
                     if (running.get()) Log.w(TAG, "LAN server accept error")
                 }
             }
         }
-        Log.i(TAG, "Admin LAN Server running on $ip:$actualPort")
+        startDiscoveryResponder(roomName, joinCode, actualPort, token)
+        Log.i(TAG, "Admin LAN Server running on $ip:$actualPort (discovery UDP:$DISCOVERY_PORT)")
+    }
+
+    private fun startDiscoveryResponder(roomName: String, joinCode: String, httpPort: Int, token: String) {
+        val ds = runCatching {
+            DatagramSocket(DISCOVERY_PORT).apply { broadcast = true }
+        }.getOrNull() ?: return
+        discoverySocket = ds
+
+        val normalizedCode = normalizeCode(joinCode)
+        executor.execute {
+            val buf = ByteArray(1024)
+            while (running.get()) {
+                try {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    ds.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                    if (msg.startsWith(DISCOVERY_PREFIX)) {
+                        val requestedCode = normalizeCode(msg.removePrefix(DISCOVERY_PREFIX))
+                        if (requestedCode == normalizedCode || requestedCode == "ANY") {
+                            val replyObj = JSONObject().apply {
+                                put("ok", true)
+                                put("roomName", roomName)
+                                put("joinCode", joinCode)
+                                put("hostIp", getLocalWifiIpv4())
+                                put("port", httpPort)
+                                put("token", token)
+                            }
+                            val replyBytes = replyObj.toString().toByteArray(Charsets.UTF_8)
+                            ds.send(DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port))
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }
     }
 
     private fun stopServer() {
         if (!running.compareAndSet(true, false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
+        runCatching { discoverySocket?.close() }
+        discoverySocket = null
         executor.shutdownNow()
         _serverState.value = _serverState.value.copy(isRunning = false)
     }
 
-    private fun handleHttpClient(socket: Socket, roomName: String, expectedToken: String) {
+    private fun handleHttpClient(socket: Socket, roomName: String, expectedJoinCode: String, expectedToken: String) {
         socket.use { s ->
             val input = BufferedInputStream(s.getInputStream())
             val output = s.getOutputStream()
@@ -157,27 +199,17 @@ class AdminLanService : Service() {
                         sendJson(output, 403, JSONObject().put("ok", false).put("error", "invalid_token"))
                         return
                     }
-                    val deviceId = body.optString("deviceId").trim()
-                    val name = body.optString("name", "عضو").trim().ifBlank { "عضو" }
-                    if (deviceId.isBlank()) {
-                        sendJson(output, 400, JSONObject().put("ok", false).put("error", "missing_device_id"))
+                    handleJoinSuccess(output, roomName, expectedJoinCode, expectedToken, body)
+                }
+
+                "/api/join-by-code" -> {
+                    val body = runCatching { JSONObject(req.body) }.getOrNull()
+                    val code = normalizeCode(body?.optString("joinCode").orEmpty())
+                    if (body == null || code != normalizeCode(expectedJoinCode)) {
+                        sendJson(output, 403, JSONObject().put("ok", false).put("error", "invalid_code"))
                         return
                     }
-                    val existing = membersMap[deviceId]
-                    val member = (existing ?: RemoteMember(deviceId = deviceId, name = name)).copy(
-                        name = name,
-                        lastSeenMs = System.currentTimeMillis(),
-                        isOnWifi = true
-                    )
-                    membersMap[deviceId] = member
-                    persistAndEmit()
-
-                    val resp = JSONObject().apply {
-                        put("ok", true)
-                        put("roomName", roomName)
-                        put("policy", policyToJson(member.policy))
-                    }
-                    sendJson(output, 200, resp)
+                    handleJoinSuccess(output, roomName, expectedJoinCode, expectedToken, body)
                 }
 
                 "/api/heartbeat" -> {
@@ -250,6 +282,41 @@ class AdminLanService : Service() {
             }
         }
     }
+
+    private fun handleJoinSuccess(
+        output: OutputStream,
+        roomName: String,
+        joinCode: String,
+        token: String,
+        body: JSONObject
+    ) {
+        val deviceId = body.optString("deviceId").trim()
+        val name = body.optString("name", "عضو").trim().ifBlank { "عضو" }
+        if (deviceId.isBlank()) {
+            sendJson(output, 400, JSONObject().put("ok", false).put("error", "missing_device_id"))
+            return
+        }
+        val existing = membersMap[deviceId]
+        val member = (existing ?: RemoteMember(deviceId = deviceId, name = name)).copy(
+            name = name,
+            lastSeenMs = System.currentTimeMillis(),
+            isOnWifi = true
+        )
+        membersMap[deviceId] = member
+        persistAndEmit()
+
+        val resp = JSONObject().apply {
+            put("ok", true)
+            put("roomName", roomName)
+            put("joinCode", joinCode)
+            put("token", token)
+            put("policy", policyToJson(member.policy))
+        }
+        sendJson(output, 200, resp)
+    }
+
+    private fun normalizeCode(raw: String): String =
+        raw.trim().uppercase().replace("NQ-", "").replace("NQ", "").replace("-", "").replace(" ", "")
 
     private data class HttpReq(val method: String, val path: String, val body: String)
 
@@ -359,6 +426,8 @@ class AdminLanService : Service() {
         private const val NOTIF_ID = 2001
         const val ACTION_START = "com.netquota.app.ADMIN_START"
         const val ACTION_STOP = "com.netquota.app.ADMIN_STOP"
+        const val DISCOVERY_PORT = 8788
+        const val DISCOVERY_PREFIX = "NETQUOTA_DISCOVER|"
 
         private val cmdSeq = AtomicLong(System.currentTimeMillis())
         private val membersMap = ConcurrentHashMap<String, RemoteMember>()

@@ -19,13 +19,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -47,8 +50,8 @@ import com.netquota.app.ui.theme.AccentSecondary
 import com.netquota.app.ui.theme.BgDark
 import com.netquota.app.ui.theme.BorderSubtle
 import com.netquota.app.ui.theme.StatusDanger
+import com.netquota.app.ui.theme.StatusHealthy
 import com.netquota.app.ui.theme.SurfaceCard
-import com.netquota.app.ui.theme.SurfaceElevated
 import com.netquota.app.ui.theme.TextPrimary
 import com.netquota.app.ui.theme.TextSecondary
 
@@ -56,12 +59,19 @@ import com.netquota.app.ui.theme.TextSecondary
 fun OnboardingScreen(
     initialName: String,
     joinError: String?,
+    isJoining: Boolean = false,
+    initialShowManualJoin: Boolean = false,
     onCreateAdminRoom: (displayName: String, roomName: String) -> Unit,
-    onScanQrAsMember: (displayName: String) -> Unit
+    onScanQrAsMember: (displayName: String) -> Unit,
+    onJoinByCode: (displayName: String, joinCode: String, manualIp: String) -> Unit
 ) {
     var name by remember { mutableStateOf(initialName) }
     var showCreateRoom by remember { mutableStateOf(false) }
+    var showManualJoin by remember(initialShowManualJoin) { mutableStateOf(initialShowManualJoin) }
     var roomName by remember { mutableStateOf("بيت العيلة") }
+    var joinCode by remember { mutableStateOf("") }
+    var manualIp by remember { mutableStateOf("") }
+    var showAdvancedIp by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -71,9 +81,9 @@ fun OnboardingScreen(
                 .background(BgDark)
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -154,12 +164,13 @@ fun OnboardingScreen(
                 icon = Icons.Rounded.AdminPanelSettings,
                 accent = AccentPrimary,
                 title = "أنا الأدمن — إنشاء شبكة",
-                subtitle = "أنشئ غرفة، اعرض كود QR، وتحكم في كوتة وسرعة كل الأجهزة المتصلة.",
+                subtitle = "أنشئ غرفة، اعرض كود QR وكود الانضمام، وتحكم في كل الأجهزة.",
                 onClick = {
                     if (name.trim().isBlank()) {
                         validationError = "من فضلك اكتب اسمك الأول."
                     } else {
                         showCreateRoom = !showCreateRoom
+                        showManualJoin = false
                     }
                 }
             )
@@ -200,8 +211,8 @@ fun OnboardingScreen(
             RoleOptionCard(
                 icon = Icons.Rounded.QrCodeScanner,
                 accent = AccentSecondary,
-                title = "انضمام لشبكة (عضو)",
-                subtitle = "امسح كود الـ QR الظاهر على موبايل الأدمن للاتصال بشبكته على الواي فاي.",
+                title = "انضمام بمسح كود QR (كاميرا عالية الدقة)",
+                subtitle = "افتح الكاميرا مع التركيز التلقائي والفلاش وامسح الكود من موبايل الأدمن.",
                 onClick = {
                     val cleanName = name.trim()
                     if (cleanName.isBlank()) {
@@ -211,6 +222,85 @@ fun OnboardingScreen(
                     }
                 }
             )
+
+            RoleOptionCard(
+                icon = Icons.Rounded.Keyboard,
+                accent = StatusHealthy,
+                title = "انضمام بإدخال كود الغرفة يدوياً",
+                subtitle = "اكتب كود الغرفة (مثال: NQ-4821 أو 4821) للانضمام التلقائي على نفس الواي فاي.",
+                onClick = {
+                    if (name.trim().isBlank()) {
+                        validationError = "من فضلك اكتب اسمك الأول."
+                    } else {
+                        showManualJoin = !showManualJoin
+                        showCreateRoom = false
+                    }
+                }
+            )
+
+            if (showManualJoin) {
+                SectionCard(title = "إدخال كود الغرفة يدوياً") {
+                    OutlinedTextField(
+                        value = joinCode,
+                        onValueChange = {
+                            joinCode = it
+                            validationError = null
+                        },
+                        label = { Text("كود الغرفة (مثال: NQ-4821)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    TextButton(onClick = { showAdvancedIp = !showAdvancedIp }) {
+                        Text(
+                            if (showAdvancedIp) "إخفاء عنوان الـ IP" else "لو لم يكتشف الأدمن تلقائياً: أدخل IP الأدمن",
+                            color = AccentPrimary,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    if (showAdvancedIp) {
+                        OutlinedTextField(
+                            value = manualIp,
+                            onValueChange = { manualIp = it },
+                            label = { Text("عنوان IP الأدمن (مثال: 192.168.1.5)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+
+                    Button(
+                        enabled = !isJoining,
+                        onClick = {
+                            val cleanName = name.trim()
+                            val cleanCode = joinCode.trim()
+                            if (cleanName.isBlank()) {
+                                validationError = "من فضلك اكتب اسمك الأول."
+                            } else if (cleanCode.isBlank()) {
+                                validationError = "من فضلك اكتب كود الغرفة الظاهر عند الأدمن."
+                            } else {
+                                onJoinByCode(cleanName, cleanCode, manualIp.trim())
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusHealthy)
+                    ) {
+                        if (isJoining) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = Color(0xFF06150C),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("جاري البحث والاتصال...", color = Color(0xFF06150C), fontWeight = FontWeight.Bold)
+                        } else {
+                            Text("انضمام للشبكة الآن", color = Color(0xFF06150C), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
         }
     }
 }
